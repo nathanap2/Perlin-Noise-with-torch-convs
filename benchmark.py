@@ -5,6 +5,7 @@ grid, unfolded cell corners) but is written for the compiler on equal terms: sam
 fades are computed inside the compiled function, interpolation is plain arithmetic, and the image
 is produced directly in row-major order instead of being permuted afterwards.
 `write_only` fills the output buffer without computing anything: it is the floor for any renderer.
+The cubic motif and the ripple motif are timed in the same run, in a shuffled order, so their times compare.
 """
 import argparse
 import csv
@@ -29,10 +30,13 @@ def lerp(a, b, w):
     return a + w * (b - a)
 
 
-def methods(side, size, radial, compile_mode):
+def methods(side, size, compile_mode):
+    """Renderers for the cubic motif and for the ripple motif, keyed by (motif, method), with references."""
     cells = side // size
     grid = F.normalize(torch.randn(1, 2, cells + 1, cells + 1, device="cuda"), dim=1)
     layer = build_perlin_transpose_conv(size).cuda().eval()
+    ripple = radial_weights(layer.weight)
+    cubic_table, ripple_table = phase_table(layer.weight), phase_table(ripple)
     out = torch.empty(side, side, device="cuda")
 
     def compiled(fn):
@@ -49,30 +53,12 @@ def methods(side, size, radial, compile_mode):
         return [(c[0, k], c[1, k]) for k in range(4)]
 
     shifts = ((0, 0), (0, 1), (1, 0), (1, 1))
-    weights = radial_weights(layer.weight) if radial else layer.weight
-    table = phase_table(weights)
-    functions = {"write_only": lambda g: out.fill_(0.0)}
-
-    if radial:
-        reference = F.conv_transpose2d(grid, weights, stride=size, padding=size)[0, 0, :-1, :-1]
-
-        def radial_tasptz(g):
-            row, col = cell_positions(g)
-            total = 0
-            for (gr, gc), (sr, sc) in zip(unfolded_corners(g), shifts):
-                dr, dc = row - sr, col - sc
-                blend = (fade(row) if sr else 1 - fade(row)) * (fade(col) if sc else 1 - fade(col))
-                blend = blend * torch.cos(2 * math.pi * torch.sqrt(dr * dr + dc * dc))
-                total = total + blend * (gr * dr + gc * dc)
-            return total.reshape(side, side)
-
-        functions["radial_tasptz"] = compiled(radial_tasptz)
-        functions["radial_triton_analytic"] = lambda g: render(g, table, tabulated=False, direct_radial=True)
-        functions["radial_triton_table"] = lambda g: render(g, table)
-        return grid, reference, functions
 
     def conv(g):
         return layer(g)[0, 0, :side, :side]
+
+    def ripple_conv(g):
+        return F.conv_transpose2d(g, ripple, stride=size, padding=size)[0, 0, :side, :side]
 
     def defossez(g):
         # Explicit weighted sum of the four corner contributions.
@@ -108,24 +94,45 @@ def methods(side, size, radial, compile_mode):
         values = lerp(lerp(dots[0], dots[1], fade(col)), lerp(dots[2], dots[3], fade(col)), fade(row))
         return values.reshape(side, side)
 
+    def ripple_tasptz(g):
+        # Same unfolded corners, with the ripple's square root and cosine evaluated at every corner.
+        row, col = cell_positions(g)
+        total = 0
+        for (gr, gc), (sr, sc) in zip(unfolded_corners(g), shifts):
+            dr, dc = row - sr, col - sc
+            blend = (fade(row) if sr else 1 - fade(row)) * (fade(col) if sc else 1 - fade(col))
+            blend = blend * torch.cos(2 * math.pi * torch.sqrt(dr * dr + dc * dc))
+            total = total + blend * (gr * dr + gc * dc)
+        return total.reshape(side, side)
+
+    with torch.no_grad():
+        cubic_reference = conv(grid)
+        ripple_reference = ripple_conv(grid)
+    functions = {("none", "write_only"): (lambda g: out.fill_(0.0), None)}
     for fn in (conv, defossez, kantorov, tasptz):
-        functions[fn.__name__] = compiled(fn)
-    functions["triton_analytic"] = lambda g: render(g, table, tabulated=False)
-    functions["triton_table"] = lambda g: render(g, table)
-    reference = layer(grid)[0, 0, :side, :side]
-    return grid, reference, functions
+        functions[("cubic", fn.__name__)] = (compiled(fn), cubic_reference)
+    functions[("cubic", "triton_analytic")] = (lambda g: render(g, cubic_table, tabulated=False), cubic_reference)
+    functions[("cubic", "triton_table")] = (lambda g: render(g, cubic_table), cubic_reference)
+    functions[("ripple", "conv")] = (compiled(ripple_conv), ripple_reference)
+    functions[("ripple", "tasptz")] = (compiled(ripple_tasptz), ripple_reference)
+    functions[("ripple", "triton_analytic")] = (
+        lambda g: render(g, ripple_table, tabulated=False, direct_radial=True), ripple_reference)
+    functions[("ripple", "triton_table")] = (lambda g: render(g, ripple_table), ripple_reference)
+    return grid, functions
 
 
 @torch.inference_mode()
-def benchmark(run, side, size, rounds, launches, writer, radial, flush_l2, compile_mode):
-    grid, reference, functions = methods(side, size, radial, compile_mode)
-    errors = {"write_only": ""}
-    for name, function in functions.items():
-        if name == "write_only":
+def benchmark(run, side, size, rounds, launches, writer, flush_l2, compile_mode):
+    grid, entries = methods(side, size, compile_mode)
+    functions = {key: function for key, (function, _) in entries.items()}
+    errors = {}
+    for key, (function, reference) in entries.items():
+        if reference is None:
+            errors[key] = ""
             continue
         output = function(grid)
-        torch.testing.assert_close(output, reference, rtol=0, atol=2e-6, msg=name)
-        errors[name] = (output - reference).abs().max().item()
+        torch.testing.assert_close(output, reference, rtol=0, atol=2e-6, msg=str(key))
+        errors[key] = (output - reference).abs().max().item()
     flush_buf = torch.empty(64 * 1024 * 1024 // 4, dtype=torch.float32, device="cuda") if flush_l2 else None
     graphs = {}
     for name, function in functions.items():
@@ -161,10 +168,10 @@ def benchmark(run, side, size, rounds, launches, writer, radial, flush_l2, compi
                 end.synchronize()
                 elapsed_ms = start.elapsed_time(end)
             times[name].append(1000 * elapsed_ms / launches)
-    for name, samples in times.items():
+    for (motif, name), samples in times.items():
         q1, _, q3 = statistics.quantiles(samples, method="inclusive")
-        writer.writerow([run, side, size, name, round(statistics.median(samples), 2),
-                         round(q1, 2), round(q3, 2), errors[name]])
+        writer.writerow([run, side, size, motif, name, round(statistics.median(samples), 2),
+                         round(q1, 2), round(q3, 2), errors[(motif, name)]])
     sys.stdout.flush()
 
 
@@ -175,7 +182,6 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument("--launches", type=int, default=30)
     parser.add_argument("--runs", type=int, default=1, help="Repeat the whole sweep; the CSV keeps a run column")
-    parser.add_argument("--radial", action="store_true", help="Compare tabulated and analytic ripple motifs")
     parser.add_argument("--flush-l2", action="store_true",
                         help="Flush L2 cache (64 MiB buffer) before each timed launch to measure DRAM-bound speed")
     parser.add_argument("--compile-mode", default="default", choices=["default", "max-autotune-no-cudagraphs"],
@@ -189,9 +195,9 @@ if __name__ == "__main__":
     torch.backends.cudnn.allow_tf32 = False
     print(torch.cuda.get_device_name(), torch.__version__, torch.version.cuda, triton.__version__, file=sys.stderr)
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(["run", "image_side", "cell_size", "method", "median_us", "q1_us", "q3_us", "max_abs_error"])
+    writer.writerow(["run", "image_side", "cell_size", "motif", "method", "median_us", "q1_us", "q3_us",
+                     "max_abs_error"])
     for run in range(1, args.runs + 1):
         for side in args.sides:
             for size in args.cells:
-                benchmark(run, side, size, args.rounds, args.launches, writer,
-                          args.radial, args.flush_l2, args.compile_mode)
+                benchmark(run, side, size, args.rounds, args.launches, writer, args.flush_l2, args.compile_mode)

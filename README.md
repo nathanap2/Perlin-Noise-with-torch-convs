@@ -38,7 +38,7 @@ Watch the upper-right corner of the outlined cell as the third arrow appears. It
 
 ## Changing the motif
 
-Seen this way, a single octave holds no mystery: it is one up-convolution of random gradients. The ingenuity of Perlin noise lies rather in choosing the simplest possible arrangement of impulses, a regular grid, and making up for that simplicity by summing octaves. The picture also suggests generalizations. Change the motif, or arrange the impulses differently, and other procedural noises appear. And because the motifs are ordinary weights, gradient descent can tune them so that the noise meets chosen criteria. Two sections below put this to work: a [radial motif rendered at the same cost](#when-does-storing-the-motif-pay-off), and [motifs learned to match a target spectrum](#learning-a-motif).
+Seen this way, a single octave holds no mystery: it is one up-convolution of random gradients. The ingenuity of Perlin noise lies rather in choosing the simplest possible arrangement of impulses, a regular grid, and making up for that simplicity by summing octaves. The picture also suggests generalizations. Change the motif, or arrange the impulses differently, and other procedural noises appear. And because the motifs are ordinary weights, gradient descent can tune them so that the noise meets chosen criteria. Two sections below put this to work: a [radial motif rendered by the same code](#gpu-measurements), and [motifs learned to match a target spectrum](#learning-a-motif).
 
 ![Two gradient motifs and the resulting texture, first with cubic interpolation and then with a radial ripple](motifs.png)
 
@@ -50,48 +50,33 @@ For cell size `s`, each motif has width `2s+1` and vanishes at its outer edge. A
 
 ## GPU measurements
 
-In short: for standard cubic Perlin, the polyphase table is not faster than existing code. For a motif that is costly to evaluate, it is the fastest method measured ([next section](#when-does-storing-the-motif-pay-off)).
+In short: for standard cubic Perlin, the polyphase table is not faster than existing code. For a motif that is costly to evaluate, it is the fastest method measured.
 
-**Time to render one 1024 × 1024 image, in microseconds (lower is better).** Each value is the median of three runs of 15 measurements; the runs differ by at most 0.04 µs (5 µs for the convolution). The best time in each column is in bold. PyTorch methods are compiled with `torch.compile`.
+Besides the cubic motif, every method is timed with the ripple of the figure above, which multiplies both motifs by one radial cosine. The per-pixel Triton kernel and the PyTorch adaptation then compute a square root and a cosine for each of the four corners at every pixel. No existing implementation offers this motif, so its PyTorch version was written for this comparison.
 
-| Method | 4-pixel cells | 16-pixel cells |
-|---|---:|---:|
-| **[Polyphase table](phase_kernel.py#L7-L29) (this repo)**: a [Triton kernel](phase_kernel.py#L90-L115) reads each pixel's eight coefficients from the convolution weights | 4.12 | 4.64 |
-| **[Transposed convolution](manage_kernel.py#L39-L52) (this repo)**: the definition of the noise, as a PyTorch `ConvTranspose2d` | 315.8 | 3091 |
-| [Classical Perlin in Triton](phase_kernel.py#L116-L138) (control): the same kernel, computing the cubic weights at each pixel | **3.85** | **4.05** |
-| [Défossez](https://gist.github.com/adefossez/0646dbe9ed4005480a2407c62aac8869) ([adapted](benchmark.py#L77-L90)): weighted sum of the four corners | 4.47 | 4.37 |
-| [Kantorov](https://gist.github.com/vadimkantorov/ac1b097753f217c5c11bc2ff396e0a57) ([adapted](benchmark.py#L92-L102)): gradients repeated over each cell, then interpolated | 4.36 | 4.20 |
-| [tasptz](https://github.com/tasptz/pytorch-perlin-noise/blob/a2e9a09c25eae56e6a4c52db40ef66eb12aeb925/perlin_noise/perlin_noise.py) ([adapted](benchmark.py#L104-L109)): cell corners gathered with `unfold`, then interpolated | 4.27 | 4.20 |
-| Floor: fill the output buffer without computing anything | 3.41 | 3.43 |
+**Time to render one 1024 × 1024 image, in microseconds (lower is better).** Each value is the median of three runs of 15 measurements. Both motifs were timed in the same runs, which differ by at most 0.05 µs (0.3 µs for the convolution). The best time in each column is in bold. PyTorch methods are compiled with `torch.compile`.
 
-The transposed convolution defines the noise but is not a practical renderer: cuDNN processes it as if zeros were inserted between the input samples, so almost all of its multiplications are by zero. In these L2-resident measurements, every other method costs at most 1.3 µs more than filling the output buffer. Across the six configurations in the CSV (256, 512 and 1024 pixels per side, 4- and 16-pixel cells):
+| Method | Cubic<br>4-px cells | Cubic<br>16-px cells | Ripple<br>4-px cells | Ripple<br>16-px cells |
+|---|---:|---:|---:|---:|
+| **[Polyphase table](phase_kernel.py#L7-L29) (this repo)**: a [Triton kernel](phase_kernel.py#L90-L115) reads each pixel's eight coefficients from the convolution weights, whatever the motif | 4.10 | 4.57 | **4.10** | **4.61** |
+| **[Transposed convolution](manage_kernel.py#L39-L52) (this repo)**: the definition of the noise, as a PyTorch `ConvTranspose2d` | 315.7 | 3090 | 315.7 | 3090 |
+| [Triton per pixel](phase_kernel.py#L116-L138) (control): the same kernel, computing the motif at each pixel | **3.86** | **3.99** | 6.96 | 13.07 |
+| [Défossez](https://gist.github.com/adefossez/0646dbe9ed4005480a2407c62aac8869) ([adapted](benchmark.py#L63-L76)): weighted sum of the four corners | 4.47 | 4.37 | — | — |
+| [Kantorov](https://gist.github.com/vadimkantorov/ac1b097753f217c5c11bc2ff396e0a57) ([adapted](benchmark.py#L78-L88)): gradients repeated over each cell, then interpolated | 4.37 | 4.20 | — | — |
+| [tasptz](https://github.com/tasptz/pytorch-perlin-noise/blob/a2e9a09c25eae56e6a4c52db40ef66eb12aeb925/perlin_noise/perlin_noise.py) ([adapted](benchmark.py#L90-L106)): cell corners gathered with `unfold`, then interpolated | 4.27 | 4.23 | 7.67 | 7.82 |
+| Floor: fill the output buffer without computing anything | 3.41 | 3.41 | 3.41 | 3.41 |
 
-- Classical Perlin in Triton is the fastest method in every run at 1024 × 1024, ahead of the best compiled PyTorch baseline by 4% with 16-pixel cells and 11% with 4-pixel cells. At 512 × 512 it is ahead by 4–6% with 4-pixel cells and tied with tasptz with 16-pixel cells. At 256 × 256, where every method is within 0.75 µs of the floor, compiled PyTorch is fastest.
-- The polyphase table does not speed up standard cubic Perlin. It beats the best PyTorch baseline only at 1024 × 1024 with 4-pixel cells (by 3–4%), ties at 512 × 512 with 4-pixel cells, and is 9–24% slower in the other four configurations.
-- With the L2 cache flushed before each launch (`--flush-l2`), the polyphase table is 6–18% slower than the fastest method with 16-pixel cells. With 4-pixel cells, no method is fastest in every run. [Flushed-cache measurements](benchmark_results_flush_l2.csv)
+The transposed convolution defines the noise but is not a practical renderer: cuDNN processes it as if zeros were inserted between the input samples, so almost all of its multiplications are by zero. In these L2-resident measurements, every other method costs at most 1.2 µs more than filling the output buffer. Across the six configurations in the CSV (256, 512 and 1024 pixels per side, 4- and 16-pixel cells):
 
-Maximum absolute error against the convolution was below `1.8e-7` in every comparison. [All six sizes, three runs, with quartiles and errors](benchmark_results.csv)
+- **Cubic motif.** Triton per pixel is the fastest method in every run at 512 × 512 and 1024 × 1024. At 1024 × 1024 it leads the best compiled PyTorch baseline by 5% with 16-pixel cells and 10–11% with 4-pixel cells; at 512 × 512, by 2–4% and 4–7%. At 256 × 256, where every method is within 0.75 µs of the floor, compiled PyTorch is fastest. The polyphase table beats the best PyTorch baseline with 4-pixel cells at 512 × 512 (by 2%) and 1024 × 1024 (by 3–4%). It is slower in the other four configurations: by 2–3% and 9–10% with 16-pixel cells at those sizes, and by 11–20% at 256 × 256.
+- **Ripple motif.** The polyphase table is the fastest method in every configuration and every run: 1.37–2.84× faster than Triton per pixel and 1.69–3.07× faster than compiled PyTorch. At 1024 × 1024, its time with the ripple is within 1% of its time with the cubic motif in the same runs. With 16-pixel cells at that size, the PyTorch adaptation itself beats Triton per pixel.
+- **Flushed L2 cache** (`--flush-l2`, [measurements](benchmark_results_flush_l2.csv)). All methods move closer to the cost of writing the image to memory. With the cubic motif, the table is 6–17% slower than the fastest method with 16-pixel cells and within 3% of it with 4-pixel cells. With the ripple, it remains the fastest in 17 of the 18 runs, but the margins shrink: up to 1.42× over Triton per pixel, which was 5% faster in one run at 1024 × 1024 with 4-pixel cells, and 1.15–1.38× over compiled PyTorch.
+
+Maximum absolute error against the convolution was below `1.8e-7` in every comparison. Table construction is outside the timing, so these measurements apply when the motif is reused. [All six sizes, three runs, with quartiles and errors](benchmark_results.csv)
 
 Measured on one RTX 4080 Laptop GPU with PyTorch 2.6.0+cu124, CUDA 12.4 and Triton 3.2.0. The experiment uses FP32 forward inference, one octave, one image, and fixed input shapes. All methods receive the same unit-norm gradients and cubic fade; sample positions start at the cell edge. Grid generation, table construction and compilation happen before timing. Each CUDA Graph replays 30 renders of the same input between CUDA events, and the methods are timed in a shuffled order within each round. Without `--flush-l2`, a 1024 × 1024 FP32 image (4 MB) stays in the GPU's 48 MB L2 cache, so the measurements above reflect throughput with the image resident in L2. Absolute timings on a laptop GPU shift between runs with clock and power states, so only medians from the same run should be compared. An interactive Python call also adds launch overhead. [Benchmark source](benchmark.py)
 
 The PyTorch comparisons keep the strategy of three earlier implementations: Défossez sums the four corner contributions explicitly, Kantorov expands the gradient grid, and tasptz gathers corners with `unfold`. Each is written for the compiler on equal terms: positions and fades are computed inside the compiled function, interpolation uses plain arithmetic, and the image is produced directly in row-major order. The Défossez and tasptz sources finish with a permute from cell-major to row-major order. In an earlier version of this benchmark that kept the permute, the table appeared faster than every baseline. That advantage came from the baselines' output layout, not from the table. Compiling the baselines with `--compile-mode max-autotune-no-cudagraphs` changed their 1024 × 1024 medians by at most 0.11 µs. [Défossez notebook](https://gist.github.com/adefossez/0646dbe9ed4005480a2407c62aac8869) · [Kantorov gist](https://gist.github.com/vadimkantorov/ac1b097753f217c5c11bc2ff396e0a57) · [tasptz source](https://github.com/tasptz/pytorch-perlin-noise/blob/a2e9a09c25eae56e6a4c52db40ef66eb12aeb925/perlin_noise/perlin_noise.py)
-
-## When does storing the motif pay off?
-
-The second row of the figure uses a radial cosine. We compare the polyphase table against the same Triton kernel computing the ripple at each pixel, and against a compiled PyTorch adaptation of tasptz (`radial_tasptz`). Both compute the square root and cosine for each of the four corners at every pixel. No existing implementation offers this motif, so both competitors were written for this comparison. All renderers were checked against a convolution with the same ripple motif (maximum absolute error below `1.8e-7`).
-
-**Time to render one 1024 × 1024 image with the ripple motif, in microseconds (lower is better).** Each value is the median of three runs. Absolute times varied by up to 18% between runs with the laptop's clock state, but the ranking never changed within a run. The best time in each column is in bold.
-
-| Method | 4-pixel cells | 16-pixel cells |
-|---|---:|---:|
-| **[Polyphase table](phase_kernel.py#L7-L29) (this repo)**: the ripple is read from the table by exactly the same code as cubic Perlin | **6.75** | **7.60** |
-| [Same Triton kernel](phase_kernel.py#L121-L131) (control): square root and cosine computed at each pixel | 12.18 | 22.96 |
-| [tasptz adapted to the ripple](benchmark.py#L59-L67): compiled PyTorch, same per-pixel computation | 12.82 | 13.00 |
-| Floor: fill the output buffer without computing anything | 5.28 | 5.28 |
-
-The polyphase table was the fastest method in all six configurations and all three runs. Within each run it was **1.44–3.04×** faster than per-pixel Triton and **1.71–3.29×** faster than compiled PyTorch. With 16-pixel cells at 1024 × 1024, the PyTorch adaptation itself beats per-pixel Triton. Table construction is outside the timing; these measurements apply when the motif is reused. [All radial measurements](radial_results.csv)
-
-Reproduce these runs with `python benchmark.py --radial --rounds 21 --launches 50 --runs 3`.
 
 ## Learning a motif
 
