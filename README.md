@@ -8,6 +8,8 @@ The first time I read the algorithm in its common description, it gave me the im
 
 Watch the upper-right corner of the outlined cell as the third arrow appears. Its blue lobe overlaps the red left by the first two gradients. The red fades, and part of the cell turns blue. Once the fourth corner is in place, follow the square as the view widens. The other gradients fill in the surrounding texture while every value inside the square stays fixed. Each motif reaches just one cell width from its node along either axis.
 
+Seen this way, a single octave holds no mystery: filtering impulses is everyday signal processing. The ingenuity of Perlin noise lies rather in choosing the simplest possible arrangement of impulses, a regular grid, and making up for that simplicity by summing octaves. The picture also suggests generalizations. Change the motif, or arrange the impulses differently, and other procedural noises appear. And because PyTorch implements the filter as a transposed convolution, the motifs are ordinary weights that gradient descent can tune so that the noise meets chosen criteria. Two sections below put this to work: a [radial motif rendered at the same cost](#when-does-storing-the-motif-pay-off), and [motifs learned to match a target spectrum](#learning-a-motif).
+
 ## From one gradient to two motifs
 
 Measure the offset $(u,v)$ from a lattice point in cell widths. Inside its support, define $f(t)=3t^2-2t^3$ and $w=f(1-|u|)f(1-|v|)$. Set $w=0$ outside the square $[-1,1]^2$. A gradient $(a,b)$ then contributes
@@ -28,32 +30,60 @@ For cell size `s`, each motif has width `2s+1` and vanishes at its outer edge. A
 
 ## GPU measurements
 
-One 1024 × 1024 image, 16 × 16 pixels per cell. Median GPU time and middle 50% of 15 measurements, in microseconds per image.
+One 1024 × 1024 image. Median GPU time in microseconds per image; each range spans the medians of three runs, each run taking 15 measurements.
 
-| Method | Role | Median | Q1–Q3 |
-|---|---|---:|---:|
-| PyTorch transposed convolution, compiled | **This repo** (direct motif conv) | 3090.57 | 3072.41–3091.18 |
-| **Triton, read motif coefficients from the table** | **This repo** (2D polyphase motif renderer) | **4.63** | **4.57–4.68** |
-| Triton, evaluate cubic weights per pixel | Analytic control (same 2D kernel, no table) | 4.06 | 4.03–4.13 |
-| Défossez, weighted corner sum, compiled | PyTorch baseline | 9.49 | 9.44–9.57 |
-| Kantorov, repeated gradients and interpolation, compiled | PyTorch baseline | 12.07 | 11.49–12.37 |
-| tasptz, unfolded cells and interpolation, compiled | PyTorch baseline | 4.85 | 4.81–4.88 |
+| Method | 4-pixel cells | 16-pixel cells |
+|---|---:|---:|
+| Fill the output buffer, no computation (floor) | 3.41 | 3.41–3.44 |
+| PyTorch transposed convolution, compiled | 315.7–315.8 | 3091–3096 |
+| Défossez, weighted corner sum, compiled | 4.46–4.47 | 4.37 |
+| Kantorov, repeated gradients and interpolation, compiled | 4.33–4.37 | 4.19–4.20 |
+| tasptz, unfolded cells and interpolation, compiled | 4.25–4.27 | 4.20 |
+| Triton, cubic weights evaluated per pixel | **3.84–3.86** | **4.03–4.05** |
+| Triton, motif coefficients read from the table | 4.10–4.13 | 4.63–4.64 |
 
-With 2D cell-row tiling (loading each cell's four corner gradients once with `evict_last` and broadcasting across the cell's columns for `tile_pr` rows), the polyphase Triton table outperforms all compiled PyTorch baselines—including `tasptz`—across all six standard cubic configurations (by 4.5–20% in steady-state L2-hot timing, and tying or beating `tasptz` under `--flush-l2` DRAM timing at 1024 × 1024). The matched analytic Triton control remains slightly faster for simple cubic Perlin (`4.06` vs `4.63 µs` at 1024 × 1024, `s=16`), while the table keeps constant cost for arbitrary motifs. Maximum absolute error across all comparisons was below `1.5e-7`. [All six sizes, with quartiles and errors](benchmark_results.csv)
+The transposed convolution defines the noise but is not a practical renderer: cuDNN processes it as if zeros were inserted between the input samples, so almost all of its multiplications are by zero. In these L2-resident measurements, every other method costs at most 1.3 µs more than filling the output buffer. Across the six configurations in the CSV (256, 512 and 1024 pixels per side, 4- and 16-pixel cells):
 
-Measured on one RTX 4080 Laptop GPU with PyTorch 2.6.0+cu124, CUDA 12.4 and Triton 3.2.0. The experiment uses FP32 forward inference, one octave, one image, and fixed input shapes. All methods receive the same unit-norm gradients and cubic fade; sample positions start at the cell edge. Grid generation, table construction and compilation happen before timing. Each CUDA Graph replays 30 renders of the same input between CUDA events. Because a 1024 × 1024 FP32 image (4 MB) fits inside the GPU's 48 MB L2 cache, these medians measure steady-state L2-resident throughput with reused buffers; use `--flush-l2` or larger `--sides` to probe DRAM-bound throughput. Absolute timings on a laptop GPU can also shift between runs with boost-clock / power-state changes, and an interactive Python call includes additional launch overhead. [Benchmark source](benchmark.py)
+- The per-pixel Triton kernel is the fastest method in every run at 1024 × 1024, by 4% (16-pixel cells) to 11% (4-pixel cells) over the best compiled PyTorch baseline. At 512 × 512 it is ahead by 4–6% with 4-pixel cells and tied with tasptz with 16-pixel cells. At 256 × 256, where every method is within 0.75 µs of the floor, compiled PyTorch is fastest.
+- The table does not speed up standard cubic Perlin. It beats the best PyTorch baseline only at 1024 × 1024 with 4-pixel cells (by 3–4%), ties at 512 × 512 with 4-pixel cells, and is 9–24% slower in the other four configurations.
+- With the L2 cache flushed before each launch (`--flush-l2`), the table is 6–18% slower than the fastest method with 16-pixel cells. With 4-pixel cells, no method is fastest in every run. [Flushed-cache measurements](benchmark_results_flush_l2.csv)
 
-The PyTorch comparisons adapt three earlier implementations to these shared conventions. Défossez sums the four corner contributions explicitly, Kantorov expands the gradient grid, and tasptz gathers corners with `unfold`. [Défossez notebook](https://gist.github.com/adefossez/0646dbe9ed4005480a2407c62aac8869) · [Kantorov gist](https://gist.github.com/vadimkantorov/ac1b097753f217c5c11bc2ff396e0a57) · [tasptz source](https://github.com/tasptz/pytorch-perlin-noise/blob/a2e9a09c25eae56e6a4c52db40ef66eb12aeb925/perlin_noise/perlin_noise.py)
+Maximum absolute error against the convolution was below `1.8e-7` in every comparison. [All six sizes, three runs, with quartiles and errors](benchmark_results.csv)
+
+Measured on one RTX 4080 Laptop GPU with PyTorch 2.6.0+cu124, CUDA 12.4 and Triton 3.2.0. The experiment uses FP32 forward inference, one octave, one image, and fixed input shapes. All methods receive the same unit-norm gradients and cubic fade; sample positions start at the cell edge. Grid generation, table construction and compilation happen before timing. Each CUDA Graph replays 30 renders of the same input between CUDA events, and the methods are timed in a shuffled order within each round. Without `--flush-l2`, a 1024 × 1024 FP32 image (4 MB) stays in the GPU's 48 MB L2 cache, so the measurements above reflect throughput with the image resident in L2. Absolute timings on a laptop GPU shift between runs with clock and power states, so only medians from the same run should be compared. An interactive Python call also adds launch overhead. [Benchmark source](benchmark.py)
+
+The PyTorch comparisons keep the strategy of three earlier implementations: Défossez sums the four corner contributions explicitly, Kantorov expands the gradient grid, and tasptz gathers corners with `unfold`. Each is written for the compiler on equal terms: positions and fades are computed inside the compiled function, interpolation uses plain arithmetic, and the image is produced directly in row-major order. The Défossez and tasptz sources finish with a permute from cell-major to row-major order. In an earlier version of this benchmark that kept the permute, the table appeared faster than every baseline. That advantage came from the baselines' output layout, not from the table. Compiling the baselines with `--compile-mode max-autotune-no-cudagraphs` changed their 1024 × 1024 medians by at most 0.11 µs. [Défossez notebook](https://gist.github.com/adefossez/0646dbe9ed4005480a2407c62aac8869) · [Kantorov gist](https://gist.github.com/vadimkantorov/ac1b097753f217c5c11bc2ff396e0a57) · [tasptz source](https://github.com/tasptz/pytorch-perlin-noise/blob/a2e9a09c25eae56e6a4c52db40ef66eb12aeb925/perlin_noise/perlin_noise.py)
 
 ## When does storing the motif pay off?
 
-The second row of the figure uses a radial cosine. We compare the polyphase table against both a matched analytic Triton control and an unfolded compiled PyTorch adaptation (`radial_tasptz`) that evaluate the square root and cosine at each contributing corner. All renderers were checked against a convolution with the same ripple motif (maximum absolute error below `1.8e-7`). With 16-pixel cells, across three separate runs, the table was **2.26–2.41×** faster than analytic Triton and **3.19–3.38×** faster than compiled PyTorch at 512 × 512, and **2.88–3.05×** faster than analytic Triton and **3.96–4.17×** faster than compiled PyTorch at 1024 × 1024. Absolute times varied between runs with laptop GPU clock states; each ratio compares medians within one run. Table construction is outside the timing; these measurements apply when the motif is reused. [All radial measurements](radial_results.csv)
+The second row of the figure uses a radial cosine. We compare the table against a matched per-pixel Triton kernel and a compiled PyTorch adaptation of tasptz (`radial_tasptz`). Both compute the square root and cosine for each of the four corners at every pixel. All renderers were checked against a convolution with the same ripple motif (maximum absolute error below `1.8e-7`). The table was the fastest method in all six configurations and all three runs. Within each run it was **1.44–3.04×** faster than per-pixel Triton and **1.71–3.29×** faster than compiled PyTorch. With 16-pixel cells at 1024 × 1024, the PyTorch adaptation itself beats per-pixel Triton. Table construction is outside the timing; these measurements apply when the motif is reused. [All radial measurements](radial_results.csv)
 
-Reproduce each run with `python benchmark.py --radial --rounds 21 --launches 50`.
+Reproduce these runs with `python benchmark.py --radial --rounds 21 --launches 50 --runs 3`.
+
+## Learning a motif
+
+The motifs are ordinary convolution weights, so the same `ConvTranspose2d` can be trained. [learn_motif.py](learn_motif.py) asks for noise with an oriented band-pass spectrum: stripes at 30°, with a period of 12 pixels. Cubic Perlin has no oriented structure. Each of 600 Adam steps draws 16 fresh random gradient grids, renders them through the convolution, and compares their averaged, windowed periodogram with the target on a log scale. The motifs therefore learn a property of the noise, not of particular images. Only the outer edge is held at zero, so the result still fits the four-corner table.
+
+![Target noise, cubic Perlin and two learned motifs, with the learned motifs and spectrum profiles](learned_motif.png)
+
+Measured on 16 unseen gradient grids, 256 × 256 pixels with 16-pixel cells:
+
+| Motif | Spectral loss | Out-of-band power | In-cell variance, min / max |
+|---|---:|---:|---:|
+| Cubic Perlin | 1.208 | 1.13% | 0.000 |
+| Learned, spectrum only | 0.0044 | 0.09% | 0.015 |
+| Learned, spectrum and flat variance | 0.0075 | 0.10% | 0.837 |
+| Exemplars drawn from the target spectrum | 0.0038 | 0.09% | — |
+
+Out-of-band power is the share of power where the target is below a thousandth of its peak. The exemplars are filtered white noise with exactly the target spectrum. Their row shows the best score this estimator reaches with 16 images.
+
+Matching the averaged spectrum is not enough, because it ignores where a pixel sits inside its cell. At a lattice node, only the centre of one motif contributes; elsewhere, four motif samples do. With the spectrum alone, the in-cell variance spans a factor of 65. It is lowest near the nodes and along the cell edges, and the lattice shows as faint horizontal and vertical bands. For unit gradients with uniform directions, the variance at each position in a cell is exactly half the sum of its squared table coefficients. Adding the squared coefficient of variation of that variance to the loss removes the bands. The cost is a narrower spectral peak, so the stripes come out longer and more regular than in the target. With a shallow floor in the log-spectral loss, the optimizer flattened the variance with isolated spikes in the motif instead. The floor sits at 1e-4 of the target peak so that this leakage stays visible.
+
+The learned motifs resemble Gabor wavelets in quadrature, which links this lattice noise to Gabor noise (Lagae et al., *Procedural noise using sparse Gabor convolution*, SIGGRAPH 2009). The figure renders them through `phase_table` and the Triton kernel, and checks the result against the convolution. The Triton renderer is forward-only, so training goes through the convolution.
 
 ## Try it
 
-Use a CUDA-enabled PyTorch environment with Triton and NumPy. Matplotlib regenerates the static figure. The CPU animation also uses Pillow (run `python make_animation.py`). Run from the repository root.
+Use a CUDA-enabled PyTorch environment with Triton and NumPy. Matplotlib regenerates the static figures. The CPU animation also uses Pillow (run `python make_animation.py`). Run from the repository root.
 
 ```python
 import torch
@@ -73,8 +103,10 @@ with torch.inference_mode():
 The Triton path takes one contiguous float32 grid. Its first gradient channel follows rows and its second follows columns. It returns the half-open image domain, dropping the convolution's final boundary row and column. For custom motifs, keep the outermost samples zero and rebuild the table when the weights change.
 
 ```sh
-python benchmark.py
+python benchmark.py --runs 3              # benchmark_results.csv
+python benchmark.py --runs 3 --flush-l2   # benchmark_results_flush_l2.csv
 python make_figure.py
+python learn_motif.py                     # learned_motif.png, about 10 s
 ```
 
 The benchmark prints CSV to standard output. Use `python benchmark.py --help` to change the sizes or number of repetitions.

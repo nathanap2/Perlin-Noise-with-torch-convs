@@ -120,3 +120,25 @@ def test_quiver_uses_col_as_horizontal_and_row_as_vertical(monkeypatch):
     np.testing.assert_array_equal(captured["v"], field[0])
     np.testing.assert_array_equal(captured["u"], field[1])
     plt.close("all")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton tests")
+def test_learned_motif_generalizes_and_renders_with_table():
+    """Motifs learned through the differentiable convolution keep their properties on unseen gradient
+    grids, and the learned weights render identically through the Triton table."""
+    from learn_motif import (cell_variance, cubic_weights, fit_motif, held_out_metrics, oriented_band,
+                             random_gradients, synthesize)
+    from phase_kernel import phase_table, render
+
+    size, cells = 16, 8
+    target = oriented_band(size * cells, period=12, degrees=30, width=0.025, device="cuda")
+    learned = fit_motif(target, size, cells, steps=200, batch=8)
+    metrics = held_out_metrics({"cubic": cubic_weights(size, "cuda"), "learned": learned}, target, cells)
+    assert metrics["learned"][0] < 0.1 * metrics["cubic"][0]
+    variance = cell_variance(learned)
+    assert variance.min() / variance.max() > 0.5
+
+    with torch.inference_mode():
+        grid = random_gradients(1, 5, torch.Generator(device="cuda").manual_seed(4))
+        torch.testing.assert_close(render(grid, phase_table(learned)), synthesize(grid, learned)[0],
+                                   rtol=0, atol=2e-6)

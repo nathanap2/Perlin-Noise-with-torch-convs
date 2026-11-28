@@ -5,7 +5,7 @@ import triton.language as tl
 
 
 def phase_table(weight, *, edge_atol=1e-6):
-    """Split two centered motifs with zero outer edges into four corner contributions."""
+    """Split two centered motifs with zero outer edges into four corner contributions (differentiable slicing)."""
     if weight.ndim != 4 or weight.shape[:2] != (2, 1):
         raise ValueError("Expected ConvTranspose2d weights shaped (2, 1, 2*s+1, 2*s+1)")
     side = weight.shape[-1]
@@ -13,7 +13,7 @@ def phase_table(weight, *, edge_atol=1e-6):
         raise ValueError("Motifs must be square with positive integer radius")
     if edge_atol < 0:
         raise ValueError("edge_atol must be non-negative")
-    motifs = weight.detach()[:, 0]
+    motifs = weight[:, 0]
     outer_max = max(
         motifs[:, [0, -1], :].abs().max().item(),
         motifs[:, :, [0, -1]].abs().max().item(),
