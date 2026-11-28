@@ -27,7 +27,7 @@ def main():
             panel.set_xticks([])
             panel.set_yticks([])
         panels[0].set_ylabel(label, fontsize=13)
-    for panel, title in zip(axes[0], ("Row motif", "Column motif", "Same gradient grid")):
+    for panel, title in zip(axes[0], ("Row motif", "Column motif", "Resulting texture")):
         panel.set_title(title)
     fig.savefig("motifs.png", dpi=150)
     plt.close(fig)

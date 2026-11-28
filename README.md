@@ -1,6 +1,22 @@
 # Perlin noise as a transposed convolution
 
-What does one lattice gradient draw? Give a single node a unit gradient along a grid axis and it draws a pair of lobes. Any other gradient at that node draws a weighted sum of the two axis motifs. Shift those motifs to every node and add them up: the result is one octave of 2D Perlin noise. A two-channel PyTorch transposed convolution performs that sum directly.
+## Motivation
+
+The first time I read the algorithm in its common description, it gave me the impression of a black magic recipe. I wanted a picture I could reason from. In signal-processing terms, imagine a regular grid of impulses and ask what shape a single impulse draws after filtering. For Perlin noise, each grid point carries two numbers: the components of its gradient. Each component scales a different motif.
+
+![Four gradients build the outlined cell. The view widens to six by six cells, and neighboring gradients fill in the surrounding texture.](four_corners.gif)
+
+Watch the upper-right corner of the outlined cell as the third arrow appears. Its blue lobe overlaps the red left by the first two gradients. The red fades, and part of the cell turns blue. Once the fourth corner is in place, follow the square as the view widens. The other gradients fill in the surrounding texture while every value inside the square stays fixed. Each motif reaches just one cell width from its node along either axis.
+
+## From one gradient to two motifs
+
+Measure the offset $(u,v)$ from a lattice point in cell widths. Inside its support, define $f(t)=3t^2-2t^3$ and $w=f(1-|u|)f(1-|v|)$. Set $w=0$ outside the square $[-1,1]^2$. A gradient $(a,b)$ then contributes
+
+$$
+(au+bv)w = a(uw) + b(vw).
+$$
+
+The two images $uw$ and $vw$ are the convolution weights. In array order the first points along rows and the second along columns. With a stride of one cell width in pixels, PyTorch places a copy at each lattice point and sums the overlaps. The notebook shows the window, displacement field and final kernel separately. [Original illustrated notebook](visualize_kernel.ipynb)
 
 ![Two gradient motifs and the resulting texture, first with cubic interpolation and then with a radial ripple](motifs.png)
 
@@ -8,7 +24,7 @@ Both rows use exactly the same gradient grid. In the second row each motif is mu
 
 ## Two ways to evaluate the same motifs
 
-For cell size `s`, each motif has width `2s+1` and vanishes at its outer edge. At any given pixel, only the four corners of its cell can contribute. The pixel's position within that cell determines which two coefficients to read for each corner. We can slice those eight coefficients straight out of the convolution weights and reuse them at the same position in every cell. The resulting table has shape `(4, 2, s, s)`. This is a polyphase decomposition. [Original derivation](convolution_notes.md) · [Related work on transposed and sub-pixel convolutions](https://arxiv.org/abs/1609.07009)
+For cell size `s`, each motif has width `2s+1` and vanishes at its outer edge. At any given pixel, only the four corners of its cell can contribute. The pixel's position within that cell determines which two coefficients to read for each corner. We can slice those eight coefficients straight out of the convolution weights and reuse them at the same position in every cell. The resulting table has shape `(4, 2, s, s)`. This is a polyphase decomposition. [Related work on transposed and sub-pixel convolutions](https://arxiv.org/abs/1609.07009)
 
 ## GPU measurements
 
@@ -37,7 +53,7 @@ Reproduce each run with `python benchmark.py --radial --rounds 31 --launches 100
 
 ## Try it
 
-Use a CUDA-enabled PyTorch environment with Triton and NumPy. Matplotlib is needed to regenerate the figure. Run from the repository root.
+Use a CUDA-enabled PyTorch environment with Triton and NumPy. Matplotlib regenerates the static figure. The CPU animation also uses Pillow (run `python make_animation.py`). Run from the repository root.
 
 ```python
 import torch
