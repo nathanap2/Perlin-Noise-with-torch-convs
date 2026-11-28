@@ -2,23 +2,43 @@
 
 ## Motivation
 
-The first time I read the algorithm in its common description, it gave me the impression of a black magic recipe. I wanted a picture I could reason from. In signal-processing terms, imagine a regular grid of impulses and ask what shape a single impulse draws after filtering. For Perlin noise, each grid point carries two numbers: the components of its gradient. Each component scales a different motif.
+The first time I read the algorithm in its common description, it gave me the impression of a black magic recipe. I wanted a picture I could reason from. Coming from data science, I found one in a layer that every U-Net decoder uses: the up-convolution, also called transposed convolution. This page builds Perlin noise from it in three steps.
 
-![Four gradients build the outlined cell. The view widens to six by six cells, and neighboring gradients fill in the surrounding texture.](four_corners.gif)
+## Up-convolutions, one scalar at a time
 
-Watch the upper-right corner of the outlined cell as the third arrow appears. Its blue lobe overlaps the red left by the first two gradients. The red fades, and part of the cell turns blue. Once the fourth corner is in place, follow the square as the view widens. The other gradients fill in the surrounding texture while every value inside the square stays fixed. Each motif reaches just one cell width from its node along either axis.
+A [U-Net](https://arxiv.org/abs/1505.04597) decoder or a GAN generator enlarges its feature maps with `ConvTranspose2d`. With a stride of `s` pixels, each input value stamps a copy of the kernel, scaled by that value, `s` pixels away from the copies of its neighbors. Where copies overlap, they add up.
 
-Seen this way, a single octave holds no mystery: filtering impulses is everyday signal processing. The ingenuity of Perlin noise lies rather in choosing the simplest possible arrangement of impulses, a regular grid, and making up for that simplicity by summing octaves. The picture also suggests generalizations. Change the motif, or arrange the impulses differently, and other procedural noises appear. And because PyTorch implements the filter as a transposed convolution, the motifs are ordinary weights that gradient descent can tune so that the noise meets chosen criteria. Two sections below put this to work: a [radial motif rendered at the same cost](#when-does-storing-the-motif-pay-off), and [motifs learned to match a target spectrum](#learning-a-motif).
+![An up-convolution with stride 10: each input value scales the kernel, the scaled copy is stamped on the output, and overlapping stamps add up](upconv.gif)
 
-## From one gradient to two motifs
+Most animations of this layer draw it as an ordinary convolution sliding over an input with zeros inserted between the samples ([Dumoulin and Visin](https://arxiv.org/abs/1603.07285)). The stamping view computes the same thing and is easier to follow here.
 
-Measure the offset $(u,v)$ from a lattice point in cell widths. Inside its support, define $f(t)=3t^2-2t^3$ and $w=f(1-|u|)f(1-|v|)$. Set $w=0$ outside the square $[-1,1]^2$. A gradient $(a,b)$ then contributes
+The same operation happens with light. Put a slide carrying the kernel behind a sheet pierced at every node. Each hole acts as a pinhole camera and throws its own copy of the slide on the wall, and a half-closed hole throws a dimmer copy. The wall shows the sum of the copies: the up-convolution of the hole openings.
+
+![A slide carrying the kernel shines through a sheet with one hole per node; each hole projects a copy of the slide onto the wall, where the copies add up](projector.png)
+
+The kernel decides what the up-convolution draws. Measure the offset $(u,v)$ from a node in cell widths. With the tent kernel $(1-|u|)(1-|v|)$, the up-convolution performs bilinear upsampling, and [fully convolutional networks](https://arxiv.org/abs/1411.4038) initialize their up-convolutions this way. The animation uses the smoothstep window $w=f(1-|u|)f(1-|v|)$ instead, with $f(t)=3t^2-2t^3$ inside the square $[-1,1]^2$ and $w=0$ outside. Random input values then give value noise, the simpler cousin of Perlin noise. Because $f(t)+f(1-t)=1$, the four windows over any pixel sum to one, so a constant input gives a constant output. A learned up-convolution offers no such guarantee, and uneven overlaps are a known source of [checkerboard artifacts](https://distill.pub/2016/deconv-checkerboard/). [Figure source](make_upconv_figures.py)
+
+## A gradient is two scalar up-convolutions
+
+Perlin noise stores a gradient $(a,b)$ at each node instead of a value. Its contribution is the window times the dot product of the gradient with the offset:
 
 $$
 (au+bv)w = a(uw) + b(vw).
 $$
 
-The two images $uw$ and $vw$ are the convolution weights. In array order the first points along rows and the second along columns. With a stride of one cell width in pixels, PyTorch places a copy at each lattice point and sums the overlaps. The notebook shows the window, displacement field and final kernel separately. [Original illustrated notebook](visualize_kernel.ipynb)
+The vector problem therefore splits into two scalar ones. The row components $a$ go through an up-convolution with the motif $uw$, the column components $b$ go through one with $vw$, and the two results add up. In PyTorch, this is a [single `ConvTranspose2d`](manage_kernel.py#L39-L52) with two input channels, one per component, whose weights are the two motifs.
+
+![Row components up-convolved with the row motif, plus column components up-convolved with the column motif, equals Perlin noise](two_upconvs.png)
+
+The animation below builds one cell with both components at once.
+
+![Four gradients build the outlined cell. The view widens to six by six cells, and neighboring gradients fill in the surrounding texture.](four_corners.gif)
+
+Watch the upper-right corner of the outlined cell as the third arrow appears. Its blue lobe overlaps the red left by the first two gradients. The red fades, and part of the cell turns blue. Once the fourth corner is in place, follow the square as the view widens. The other gradients fill in the surrounding texture while every value inside the square stays fixed. Each motif reaches just one cell width from its node along either axis. The notebook shows the window, displacement field and final kernel separately. [Original illustrated notebook](visualize_kernel.ipynb)
+
+## Changing the motif
+
+Seen this way, a single octave holds no mystery: it is one up-convolution of random gradients. The ingenuity of Perlin noise lies rather in choosing the simplest possible arrangement of impulses, a regular grid, and making up for that simplicity by summing octaves. The picture also suggests generalizations. Change the motif, or arrange the impulses differently, and other procedural noises appear. And because the motifs are ordinary weights, gradient descent can tune them so that the noise meets chosen criteria. Two sections below put this to work: a [radial motif rendered at the same cost](#when-does-storing-the-motif-pay-off), and [motifs learned to match a target spectrum](#learning-a-motif).
 
 ![Two gradient motifs and the resulting texture, first with cubic interpolation and then with a radial ripple](motifs.png)
 
