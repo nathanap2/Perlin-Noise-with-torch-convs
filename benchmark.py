@@ -15,27 +15,40 @@ from phase_kernel import phase_table, radial_weights, render
 
 def methods(side, size, radial):
     cells = side // size
-    grid = torch.randn(1, 2, cells + 1, cells + 1, device="cuda")
+    grid = F.normalize(torch.randn(1, 2, cells + 1, cells + 1, device="cuda"), dim=1)
     layer = build_perlin_transpose_conv(size).cuda().eval()
+    axis = torch.arange(size, device="cuda") / size
+    def fade(t):
+        return t * t * (3 - 2 * t)
+    tile = torch.stack(torch.meshgrid(axis, axis, indexing="ij"), dim=-1)
+    local = tile.reshape(1, size * size, 1, 2)
+    fr, fc = fade(local).unbind(-1)
     if radial:
         weights = radial_weights(layer.weight)
         table = phase_table(weights)
         reference = F.conv_transpose2d(grid, weights, stride=size, padding=size)[0, 0, :-1, :-1]
+
+        def radial_tasptz(g):
+            corners = F.unfold(g, (2, 2)).reshape(2, 4, cells * cells).permute(1, 2, 0)
+            out = 0
+            for i, (sr, sc) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
+                dr = local[..., 0] - sr
+                dc = local[..., 1] - sc
+                br = fr if sr else (1 - fr)
+                bc = fc if sc else (1 - fc)
+                blend = br * bc * torch.cos(2 * torch.pi * torch.sqrt(dr * dr + dc * dc))
+                out = out + blend * (corners[i, :, 0] * dr + corners[i, :, 1] * dc)
+            return out.reshape(size, size, cells, cells).permute(2, 0, 3, 1).reshape(side, side)
+
         return grid, reference, {
+            "radial_tasptz": torch.compile(radial_tasptz, fullgraph=True, dynamic=False),
             "radial_direct": lambda g: render(g, table, tabulated=False, direct_radial=True),
             "radial_table": lambda g: render(g, table),
         }
-    axis = torch.arange(size, device="cuda") / size
     row, col = axis[:, None], axis[None, :]
-    def fade(t):
-        return t * t * (3 - 2 * t)
-
     wr, wc = 1 - fade(row), 1 - fade(col)
-    tile = torch.stack(torch.meshgrid(axis, axis, indexing="ij"), dim=-1)
     dense = tile.repeat(cells, cells, 1)
     dense_weights = fade(dense)
-    local = tile.reshape(1, size * size, 1, 2)
-    fr, fc = fade(local).unbind(-1)
     shifts = [local.new_tensor(pair) for pair in ((0, 0), (0, 1), (1, 0), (1, 1))]
     table = phase_table(layer.weight)
 
@@ -74,7 +87,7 @@ def methods(side, size, radial):
 
 
 @torch.inference_mode()
-def benchmark(side, size, rounds, launches, writer, radial=False):
+def benchmark(side, size, rounds, launches, writer, radial=False, flush_l2=False):
     grid, reference, functions = methods(side, size, radial)
     times = {name: [] for name in functions}
     errors = {}
@@ -82,27 +95,43 @@ def benchmark(side, size, rounds, launches, writer, radial=False):
         output = function(grid)
         torch.testing.assert_close(output, reference, rtol=0, atol=2e-6)
         errors[name] = (output-reference).abs().max().item()
+    flush_buf = torch.empty(64 * 1024 * 1024 // 4, dtype=torch.float32, device="cuda") if flush_l2 else None
     graphs = {}
     for name, function in functions.items():
+        for _ in range(3):
+            function(grid)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            for _ in range(launches):
+            if flush_l2:
                 captured = function(grid)
+            else:
+                for _ in range(launches):
+                    captured = function(grid)
         graphs[name] = graph
+    torch.cuda.synchronize()
     order = list(functions)
     rng = random.Random(23)
     for _ in range(rounds):
         rng.shuffle(order)
         for name in order:
-            function = functions[name]
-            for _ in range(3):
-                function(grid)
-            start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-            start.record()
-            graphs[name].replay()
-            end.record()
-            end.synchronize()
-            times[name].append(1000 * start.elapsed_time(end) / launches)
+            if flush_l2:
+                starts = [torch.cuda.Event(enable_timing=True) for _ in range(launches)]
+                ends = [torch.cuda.Event(enable_timing=True) for _ in range(launches)]
+                for s, e in zip(starts, ends):
+                    flush_buf.zero_()
+                    s.record()
+                    graphs[name].replay()
+                    e.record()
+                ends[-1].synchronize()
+                elapsed_ms = sum(s.elapsed_time(e) for s, e in zip(starts, ends))
+                times[name].append(1000 * elapsed_ms / launches)
+            else:
+                start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+                start.record()
+                graphs[name].replay()
+                end.record()
+                end.synchronize()
+                times[name].append(1000 * start.elapsed_time(end) / launches)
     for name, samples in times.items():
         q1, _, q3 = statistics.quantiles(samples, method="inclusive")
         writer.writerow([side, size, name, round(statistics.median(samples), 2),
@@ -117,6 +146,8 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument("--launches", type=int, default=30)
     parser.add_argument("--radial", action="store_true", help="Compare tabulated and analytic ripple motifs")
+    parser.add_argument("--flush-l2", action="store_true",
+                        help="Flush L2 cache (64 MiB buffer) before each timed launch to measure DRAM-bound speed")
     args = parser.parse_args()
     if args.rounds < 2 or args.launches < 1 or any(
         s < 1 or n < 1 or n % s for n in args.sides for s in args.cells
@@ -129,4 +160,4 @@ if __name__ == "__main__":
     writer.writerow(["image_side", "cell_size", "method", "median_us", "q1_us", "q3_us", "max_abs_error"])
     for side in args.sides:
         for size in args.cells:
-            benchmark(side, size, args.rounds, args.launches, writer, args.radial)
+            benchmark(side, size, args.rounds, args.launches, writer, args.radial, args.flush_l2)

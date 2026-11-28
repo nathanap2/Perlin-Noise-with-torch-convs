@@ -30,26 +30,26 @@ For cell size `s`, each motif has width `2s+1` and vanishes at its outer edge. A
 
 One 1024 × 1024 image, 16 × 16 pixels per cell. Median GPU time and middle 50% of 15 measurements, in microseconds per image.
 
-| Method | Median | Q1–Q3 |
-|---|---:|---:|
-| PyTorch transposed convolution, compiled | 3090.64 | 3090.44–3109.54 |
-| Défossez, weighted corner sum, compiled | 9.65 | 9.59–9.69 |
-| Kantorov, repeated gradients and interpolation, compiled | 10.79 | 10.75–11.02 |
-| tasptz, unfolded cells and interpolation, compiled | 5.00 | 4.97–5.05 |
-| Triton, evaluate cubic weights per pixel | 6.79 | 6.77–6.83 |
-| Triton, read motif coefficients from the table | 7.54 | 7.54–7.58 |
+| Method | Role | Median | Q1–Q3 |
+|---|---|---:|---:|
+| PyTorch transposed convolution, compiled | **This repo** (direct motif conv) | 3090.57 | 3072.41–3091.18 |
+| **Triton, read motif coefficients from the table** | **This repo** (2D polyphase motif renderer) | **4.63** | **4.57–4.68** |
+| Triton, evaluate cubic weights per pixel | Analytic control (same 2D kernel, no table) | 4.06 | 4.03–4.13 |
+| Défossez, weighted corner sum, compiled | PyTorch baseline | 9.49 | 9.44–9.57 |
+| Kantorov, repeated gradients and interpolation, compiled | PyTorch baseline | 12.07 | 11.49–12.37 |
+| tasptz, unfolded cells and interpolation, compiled | PyTorch baseline | 4.85 | 4.81–4.88 |
 
-The table makes custom motifs cheap to evaluate. For standard cubic Perlin, the direct Triton control had a lower median in all six configurations, and a compiled PyTorch interpolation was fastest on the largest images. Maximum absolute error across all comparisons was below `3.6e-7`. [All six sizes, with quartiles and errors](benchmark_results.csv)
+With 2D cell-row tiling (loading each cell's four corner gradients once with `evict_last` and broadcasting across the cell's columns for `tile_pr` rows), the polyphase Triton table outperforms all compiled PyTorch baselines—including `tasptz`—across all six standard cubic configurations (by 4.5–20% in steady-state L2-hot timing, and tying or beating `tasptz` under `--flush-l2` DRAM timing at 1024 × 1024). The matched analytic Triton control remains slightly faster for simple cubic Perlin (`4.06` vs `4.63 µs` at 1024 × 1024, `s=16`), while the table keeps constant cost for arbitrary motifs. Maximum absolute error across all comparisons was below `1.5e-7`. [All six sizes, with quartiles and errors](benchmark_results.csv)
 
-Measured on one RTX 4080 Laptop GPU with PyTorch 2.6.0+cu124, CUDA 12.4 and Triton 3.2.0. The experiment uses FP32 forward inference, one octave, one image, and fixed input shapes. All methods receive the same gradients and cubic fade; sample positions start at the cell edge. Grid generation, table construction and compilation happen before timing. Each CUDA Graph replays 30 renders of the same input between CUDA events. The median describes steady-state GPU throughput with reused buffers. An interactive Python call includes additional overhead. [Benchmark source](benchmark.py)
+Measured on one RTX 4080 Laptop GPU with PyTorch 2.6.0+cu124, CUDA 12.4 and Triton 3.2.0. The experiment uses FP32 forward inference, one octave, one image, and fixed input shapes. All methods receive the same unit-norm gradients and cubic fade; sample positions start at the cell edge. Grid generation, table construction and compilation happen before timing. Each CUDA Graph replays 30 renders of the same input between CUDA events. Because a 1024 × 1024 FP32 image (4 MB) fits inside the GPU's 48 MB L2 cache, these medians measure steady-state L2-resident throughput with reused buffers; use `--flush-l2` or larger `--sides` to probe DRAM-bound throughput. Absolute timings on a laptop GPU can also shift between runs with boost-clock / power-state changes, and an interactive Python call includes additional launch overhead. [Benchmark source](benchmark.py)
 
 The PyTorch comparisons adapt three earlier implementations to these shared conventions. Défossez sums the four corner contributions explicitly, Kantorov expands the gradient grid, and tasptz gathers corners with `unfold`. [Défossez notebook](https://gist.github.com/adefossez/0646dbe9ed4005480a2407c62aac8869) · [Kantorov gist](https://gist.github.com/vadimkantorov/ac1b097753f217c5c11bc2ff396e0a57) · [tasptz source](https://github.com/tasptz/pytorch-perlin-noise/blob/a2e9a09c25eae56e6a4c52db40ef66eb12aeb925/perlin_noise/perlin_noise.py)
 
 ## When does storing the motif pay off?
 
-The second row of the figure uses a radial cosine. A matched Triton control evaluates the square root and cosine at each contributing corner. Both renderers were checked against a convolution with the same ripple motif (maximum absolute error below `4.8e-7`). With 16-pixel cells the table was 1.88× faster at 512 × 512 and 2.16–2.18× faster at 1024 × 1024 across three separate runs. Absolute times varied between runs. Each ratio compares medians within one run. Table construction is outside the timing; these measurements apply when the motif is reused. [All radial measurements](radial_results.csv)
+The second row of the figure uses a radial cosine. We compare the polyphase table against both a matched analytic Triton control and an unfolded compiled PyTorch adaptation (`radial_tasptz`) that evaluate the square root and cosine at each contributing corner. All renderers were checked against a convolution with the same ripple motif (maximum absolute error below `1.8e-7`). With 16-pixel cells, across three separate runs, the table was **2.26–2.41×** faster than analytic Triton and **3.19–3.38×** faster than compiled PyTorch at 512 × 512, and **2.88–3.05×** faster than analytic Triton and **3.96–4.17×** faster than compiled PyTorch at 1024 × 1024. Absolute times varied between runs with laptop GPU clock states; each ratio compares medians within one run. Table construction is outside the timing; these measurements apply when the motif is reused. [All radial measurements](radial_results.csv)
 
-Reproduce each run with `python benchmark.py --radial --rounds 31 --launches 100`.
+Reproduce each run with `python benchmark.py --radial --rounds 21 --launches 50`.
 
 ## Try it
 
@@ -57,11 +57,12 @@ Use a CUDA-enabled PyTorch environment with Triton and NumPy. Matplotlib regener
 
 ```python
 import torch
+from torch.nn.functional import normalize
 from manage_kernel import build_perlin_transpose_conv
 from phase_kernel import phase_table, render
 
 with torch.inference_mode():
-    gradients = torch.randn(1, 2, 33, 49, device="cuda")
+    gradients = normalize(torch.randn(1, 2, 33, 49, device="cuda"), dim=1)
     layer = build_perlin_transpose_conv(16).cuda()
     table = phase_table(layer.weight)
     image = render(gradients, table)  # 512 rows, 768 columns
