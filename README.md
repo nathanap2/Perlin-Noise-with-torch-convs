@@ -50,6 +50,8 @@ For cell size `s`, each motif has width `2s+1` and vanishes at its outer edge. A
 
 ## GPU measurements
 
+In short: for standard cubic Perlin, the polyphase table is not faster than existing code. For a motif that is costly to evaluate, it is the fastest method measured ([next section](#when-does-storing-the-motif-pay-off)).
+
 **Time to render one 1024 × 1024 image, in microseconds (lower is better).** Each value is the median of three runs of 15 measurements; the runs differ by at most 0.04 µs (5 µs for the convolution). The best time in each column is in bold. PyTorch methods are compiled with `torch.compile`.
 
 | Method | 4-pixel cells | 16-pixel cells |
@@ -76,7 +78,18 @@ The PyTorch comparisons keep the strategy of three earlier implementations: Déf
 
 ## When does storing the motif pay off?
 
-The second row of the figure uses a radial cosine. We compare the polyphase table against the same Triton kernel computing the ripple at each pixel, and against a compiled PyTorch adaptation of tasptz (`radial_tasptz`). Both compute the square root and cosine for each of the four corners at every pixel. All renderers were checked against a convolution with the same ripple motif (maximum absolute error below `1.8e-7`). The polyphase table was the fastest method in all six configurations and all three runs. Within each run it was **1.44–3.04×** faster than per-pixel Triton and **1.71–3.29×** faster than compiled PyTorch. With 16-pixel cells at 1024 × 1024, the PyTorch adaptation itself beats per-pixel Triton. Table construction is outside the timing; these measurements apply when the motif is reused. [All radial measurements](radial_results.csv)
+The second row of the figure uses a radial cosine. We compare the polyphase table against the same Triton kernel computing the ripple at each pixel, and against a compiled PyTorch adaptation of tasptz (`radial_tasptz`). Both compute the square root and cosine for each of the four corners at every pixel. No existing implementation offers this motif, so both competitors were written for this comparison. All renderers were checked against a convolution with the same ripple motif (maximum absolute error below `1.8e-7`).
+
+**Time to render one 1024 × 1024 image with the ripple motif, in microseconds (lower is better).** Each value is the median of three runs. Absolute times varied by up to 18% between runs with the laptop's clock state, but the ranking never changed within a run. The best time in each column is in bold.
+
+| Method | 4-pixel cells | 16-pixel cells |
+|---|---:|---:|
+| **[Polyphase table](phase_kernel.py#L7-L29) (this repo)**: the ripple is read from the table by exactly the same code as cubic Perlin | **6.75** | **7.60** |
+| [Same Triton kernel](phase_kernel.py#L121-L131) (control): square root and cosine computed at each pixel | 12.18 | 22.96 |
+| [tasptz adapted to the ripple](benchmark.py#L59-L67): compiled PyTorch, same per-pixel computation | 12.82 | 13.00 |
+| Floor: fill the output buffer without computing anything | 5.28 | 5.28 |
+
+The polyphase table was the fastest method in all six configurations and all three runs. Within each run it was **1.44–3.04×** faster than per-pixel Triton and **1.71–3.29×** faster than compiled PyTorch. With 16-pixel cells at 1024 × 1024, the PyTorch adaptation itself beats per-pixel Triton. Table construction is outside the timing; these measurements apply when the motif is reused. [All radial measurements](radial_results.csv)
 
 Reproduce these runs with `python benchmark.py --radial --rounds 21 --launches 50 --runs 3`.
 
