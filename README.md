@@ -30,17 +30,17 @@ For cell size `s`, each motif has width `2s+1` and vanishes at its outer edge. A
 
 ## GPU measurements
 
-**Time to render one 1024 × 1024 image, in microseconds (lower is better).** Each cell gives the lowest and highest median over three runs of 15 measurements. The methods in bold come from this repository.
+**Time to render one 1024 × 1024 image, in microseconds (lower is better).** Each cell gives the lowest and highest median over three runs of 15 measurements. PyTorch methods are compiled with `torch.compile`.
 
-| Method | Role | 4-pixel cells | 16-pixel cells |
-|---|---|---:|---:|
-| **[Polyphase table](phase_kernel.py#L7-L29)**: a [Triton kernel](phase_kernel.py#L90-L115) reads each pixel's eight coefficients from the convolution weights | **This repo**: renderer for any motif | 4.10–4.13 | 4.63–4.64 |
-| **[Transposed convolution](manage_kernel.py#L39-L52)**: PyTorch `ConvTranspose2d`, compiled | **This repo**: definition of the noise | 315.7–315.8 | 3091–3096 |
-| [Classical Perlin in Triton](phase_kernel.py#L116-L138): the same kernel, computing the cubic weights at each pixel | Control written for this comparison | 3.84–3.86 (fastest) | 4.03–4.05 (fastest) |
-| [Défossez](https://gist.github.com/adefossez/0646dbe9ed4005480a2407c62aac8869): weighted sum of the four corners | Earlier PyTorch code, [adapted](benchmark.py#L77-L90) and compiled | 4.46–4.47 | 4.37 |
-| [Kantorov](https://gist.github.com/vadimkantorov/ac1b097753f217c5c11bc2ff396e0a57): gradients repeated over each cell, then interpolated | Earlier PyTorch code, [adapted](benchmark.py#L92-L102) and compiled | 4.33–4.37 | 4.19–4.20 |
-| [tasptz](https://github.com/tasptz/pytorch-perlin-noise/blob/a2e9a09c25eae56e6a4c52db40ef66eb12aeb925/perlin_noise/perlin_noise.py): cell corners gathered with `unfold`, then interpolated | Earlier PyTorch code, [adapted](benchmark.py#L104-L109) and compiled | 4.25–4.27 | 4.20 |
-| Fill the output buffer without computing anything | Floor: the cost of writing the image | 3.41 | 3.41–3.44 |
+| Method | 4-pixel cells | 16-pixel cells |
+|---|---:|---:|
+| **[Polyphase table](phase_kernel.py#L7-L29) (this repo)**: a [Triton kernel](phase_kernel.py#L90-L115) reads each pixel's eight coefficients from the convolution weights | 4.10–4.13 | 4.63–4.64 |
+| **[Transposed convolution](manage_kernel.py#L39-L52) (this repo)**: the definition of the noise, as a PyTorch `ConvTranspose2d` | 315.7–315.8 | 3091–3096 |
+| [Classical Perlin in Triton](phase_kernel.py#L116-L138) (control): the same kernel, computing the cubic weights at each pixel | 3.84–3.86 (fastest) | 4.03–4.05 (fastest) |
+| [Défossez](https://gist.github.com/adefossez/0646dbe9ed4005480a2407c62aac8869) ([adapted](benchmark.py#L77-L90)): weighted sum of the four corners | 4.46–4.47 | 4.37 |
+| [Kantorov](https://gist.github.com/vadimkantorov/ac1b097753f217c5c11bc2ff396e0a57) ([adapted](benchmark.py#L92-L102)): gradients repeated over each cell, then interpolated | 4.33–4.37 | 4.19–4.20 |
+| [tasptz](https://github.com/tasptz/pytorch-perlin-noise/blob/a2e9a09c25eae56e6a4c52db40ef66eb12aeb925/perlin_noise/perlin_noise.py) ([adapted](benchmark.py#L104-L109)): cell corners gathered with `unfold`, then interpolated | 4.25–4.27 | 4.20 |
+| Floor: fill the output buffer without computing anything | 3.41 | 3.41–3.44 |
 
 The transposed convolution defines the noise but is not a practical renderer: cuDNN processes it as if zeros were inserted between the input samples, so almost all of its multiplications are by zero. In these L2-resident measurements, every other method costs at most 1.3 µs more than filling the output buffer. Across the six configurations in the CSV (256, 512 and 1024 pixels per side, 4- and 16-pixel cells):
 
