@@ -1,2 +1,63 @@
-# Perlin-Noise-with-torch-convs
-Use torch to produce Perlin Noise, by filtering discrete peaks
+# Perlin noise as a transposed convolution
+
+What does one lattice gradient draw? Give a single node a unit gradient along a grid axis and it draws a pair of lobes. Any other gradient at that node draws a weighted sum of the two axis motifs. Shift those motifs to every node and add them up: the result is one octave of 2D Perlin noise. A two-channel PyTorch transposed convolution performs that sum directly.
+
+![Two gradient motifs and the resulting texture, first with cubic interpolation and then with a radial ripple](motifs.png)
+
+Both rows use exactly the same gradient grid. In the second row each motif is multiplied by one radial cosine. Only the stored weights change. The plotting script renders both textures with the same Triton kernel and checks them against PyTorch. [Figure source](make_figure.py)
+
+## Two ways to evaluate the same motifs
+
+For cell size `s`, each motif has width `2s+1` and vanishes at its outer edge. At any given pixel, only the four corners of its cell can contribute. The pixel's position within that cell determines which two coefficients to read for each corner. We can slice those eight coefficients straight out of the convolution weights and reuse them at the same position in every cell. The resulting table has shape `(4, 2, s, s)`. This is a polyphase decomposition. [Original derivation](convolution_notes.md) · [Related work on transposed and sub-pixel convolutions](https://arxiv.org/abs/1609.07009)
+
+## GPU measurements
+
+One 1024 × 1024 image, 16 × 16 pixels per cell. Median GPU time and middle 50% of 15 measurements, in microseconds per image.
+
+| Method | Median | Q1–Q3 |
+|---|---:|---:|
+| PyTorch transposed convolution, compiled | 3090.64 | 3090.44–3109.54 |
+| Défossez, weighted corner sum, compiled | 9.65 | 9.59–9.69 |
+| Kantorov, repeated gradients and interpolation, compiled | 10.79 | 10.75–11.02 |
+| tasptz, unfolded cells and interpolation, compiled | 5.00 | 4.97–5.05 |
+| Triton, evaluate cubic weights per pixel | 6.79 | 6.77–6.83 |
+| Triton, read motif coefficients from the table | 7.54 | 7.54–7.58 |
+
+The table makes custom motifs cheap to evaluate. For standard cubic Perlin, the direct Triton control had a lower median in all six configurations, and a compiled PyTorch interpolation was fastest on the largest images. Maximum absolute error across all comparisons was below `3.6e-7`. [All six sizes, with quartiles and errors](benchmark_results.csv)
+
+Measured on one RTX 4080 Laptop GPU with PyTorch 2.6.0+cu124, CUDA 12.4 and Triton 3.2.0. The experiment uses FP32 forward inference, one octave, one image, and fixed input shapes. All methods receive the same gradients and cubic fade; sample positions start at the cell edge. Grid generation, table construction and compilation happen before timing. Each CUDA Graph replays 30 renders of the same input between CUDA events. The median describes steady-state GPU throughput with reused buffers. An interactive Python call includes additional overhead. [Benchmark source](benchmark.py)
+
+The PyTorch comparisons adapt three earlier implementations to these shared conventions. Défossez sums the four corner contributions explicitly, Kantorov expands the gradient grid, and tasptz gathers corners with `unfold`. [Défossez notebook](https://gist.github.com/adefossez/0646dbe9ed4005480a2407c62aac8869) · [Kantorov gist](https://gist.github.com/vadimkantorov/ac1b097753f217c5c11bc2ff396e0a57) · [tasptz source](https://github.com/tasptz/pytorch-perlin-noise/blob/a2e9a09c25eae56e6a4c52db40ef66eb12aeb925/perlin_noise/perlin_noise.py)
+
+## When does storing the motif pay off?
+
+The second row of the figure uses a radial cosine. A matched Triton control evaluates the square root and cosine at each contributing corner. Both renderers were checked against a convolution with the same ripple motif (maximum absolute error below `4.8e-7`). With 16-pixel cells the table was 1.88× faster at 512 × 512 and 2.16–2.18× faster at 1024 × 1024 across three separate runs. Absolute times varied between runs. Each ratio compares medians within one run. Table construction is outside the timing; these measurements apply when the motif is reused. [All radial measurements](radial_results.csv)
+
+Reproduce each run with `python benchmark.py --radial --rounds 31 --launches 100`.
+
+## Try it
+
+Use a CUDA-enabled PyTorch environment with Triton and NumPy. Matplotlib is needed to regenerate the figure. Run from the repository root.
+
+```python
+import torch
+from manage_kernel import build_perlin_transpose_conv
+from phase_kernel import phase_table, render
+
+with torch.inference_mode():
+    gradients = torch.randn(1, 2, 33, 49, device="cuda")
+    layer = build_perlin_transpose_conv(16).cuda()
+    table = phase_table(layer.weight)
+    image = render(gradients, table)  # 512 rows, 768 columns
+    torch.testing.assert_close(image, layer(gradients)[0, 0, :-1, :-1],
+                               rtol=0, atol=2e-6)
+```
+
+The Triton path takes one contiguous float32 grid. Its first gradient channel follows rows and its second follows columns. It returns the half-open image domain, dropping the convolution's final boundary row and column. For custom motifs, keep the outermost samples zero and rebuild the table when the weights change.
+
+```sh
+python benchmark.py
+python make_figure.py
+```
+
+The benchmark prints CSV to standard output. Use `python benchmark.py --help` to change the sizes or number of repetitions.
